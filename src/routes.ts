@@ -20,6 +20,16 @@ import {
   getClientIp,
 } from "./middleware";
 import { storage } from "./storage";
+import {
+  SSO_COOKIE,
+  readCookie,
+  buildSsoCookie,
+  clearSsoCookie,
+  isValidSubdomain,
+  renderSignInPage,
+  renderMessagePage,
+  signInPageCsp,
+} from "./sso-pages";
 
 const router = Router();
 
@@ -467,6 +477,7 @@ router.post("/logout", isAuthenticated, async (req, res) => {
       // Emit logout event
       authEvents.userLogout({ userId: claims.sub });
     }
+    res.setHeader("Set-Cookie", clearSsoCookie());
     res.json({ success: true });
   } catch (error: any) {
     console.error("Logout error:", error);
@@ -567,51 +578,132 @@ router.get("/credentials", isAuthenticated, async (req, res) => {
 // SSO ENDPOINTS
 // ============================================
 
-router.get("/sso/authorize", isAuthenticated, async (req, res) => {
+/** Validates the subdomain + callback pair every SSO entry point receives. */
+function readSsoTarget(source: any): { subdomain: string; callback: string } | { error: string } {
+  const subdomain = source?.subdomain;
+  const callback = source?.callback;
+  if (!subdomain || !callback || typeof callback !== "string") {
+    return { error: "Missing subdomain or callback URL" };
+  }
+  if (!isValidSubdomain(subdomain)) {
+    return { error: "Invalid subdomain" };
+  }
+  if (!isValidSsoCallback(callback)) {
+    console.warn("SSO callback rejected - untrusted domain");
+    return { error: "Invalid callback URL - untrusted domain" };
+  }
+  return { subdomain, callback };
+}
+
+/** Records subdomain access, mints a one-minute code and sends the browser to the callback. */
+async function redirectWithCode(res: any, userId: string, subdomain: string, callback: string) {
+  const existingAccess = await storage.getSubdomainAccess(userId, subdomain);
+  if (!existingAccess) {
+    await storage.createSubdomainAccess({ userId, subdomain, accessLevel: "user" });
+  } else {
+    await storage.updateSubdomainLastAccess(userId, subdomain);
+  }
+
+  const authCode = await authService.generateAuthorizationCode(userId, subdomain);
+  const callbackUrl = new URL(callback);
+  callbackUrl.searchParams.set("code", authCode);
+  callbackUrl.searchParams.set("subdomain", subdomain);
+  res.redirect(303, callbackUrl.toString());
+}
+
+// Browser navigation: no Authorization header. A Bearer token is still accepted
+// (API callers); otherwise the sc_sso cookie set by the hosted sign-in page.
+// With neither, the person is sent to the hosted sign-in page.
+router.get("/sso/authorize", async (req, res) => {
   try {
-    const { subdomain, callback } = req.query;
-    const claims = (req as any).user?.claims;
-
-    if (!subdomain || !callback) {
-      return res.status(400).json({ error: "Missing subdomain or callback URL" });
+    const target = readSsoTarget(req.query);
+    if ("error" in target) {
+      return res.status(400).json({ error: target.error });
     }
 
-    if (!isValidSsoCallback(callback as string)) {
-      console.warn(`SSO callback rejected - untrusted domain: ${callback}`);
-      return res.status(400).json({ error: "Invalid callback URL - untrusted domain" });
-    }
+    const authHeader = req.headers.authorization;
+    const token = authHeader?.startsWith("Bearer ")
+      ? authHeader.substring(7)
+      : readCookie(req, SSO_COOKIE);
+    const payload = token ? await authService.verifyAccessToken(token) : null;
+    const user = payload ? await storage.getUser(payload.userId) : undefined;
 
-    if (!claims) {
-      return res.redirect(`/?sso_callback=${encodeURIComponent(callback as string)}&subdomain=${subdomain}`);
-    }
-
-    const user = await storage.getUser(claims.sub);
     if (!user) {
-      return res.status(404).json({ error: "User not found" });
+      const login = new URLSearchParams({ subdomain: target.subdomain, callback: target.callback });
+      return res.redirect(303, `${req.baseUrl}/sso/login?${login.toString()}`);
     }
 
-    // Track subdomain access
-    const existingAccess = await storage.getSubdomainAccess(user.id, subdomain as string);
-    if (!existingAccess) {
-      await storage.createSubdomainAccess({
-        userId: user.id,
-        subdomain: subdomain as string,
-        accessLevel: "user",
-      });
-    } else {
-      await storage.updateSubdomainLastAccess(user.id, subdomain as string);
-    }
-
-    const authCode = await authService.generateAuthorizationCode(user.id, subdomain as string);
-
-    const callbackUrl = new URL(callback as string);
-    callbackUrl.searchParams.set("code", authCode);
-    callbackUrl.searchParams.set("subdomain", subdomain as string);
-
-    res.redirect(callbackUrl.toString());
+    await redirectWithCode(res, user.id, target.subdomain, target.callback);
   } catch (error: any) {
     console.error("SSO authorize error:", error);
     res.status(500).json({ error: "SSO authorization failed" });
+  }
+});
+
+function sendSignInPage(
+  req: any,
+  res: any,
+  status: number,
+  target: { subdomain: string; callback: string },
+  extra: { email?: string; error?: string } = {},
+) {
+  res.setHeader("Content-Security-Policy", signInPageCsp(target.callback));
+  res.setHeader("Cache-Control", "no-store");
+  res
+    .status(status)
+    .type("html")
+    .send(renderSignInPage({ action: `${req.baseUrl}/sso/login`, ...target, ...extra }));
+}
+
+router.get("/sso/login", (req, res) => {
+  const target = readSsoTarget(req.query);
+  if ("error" in target) {
+    return res.status(400).type("html").send(renderMessagePage("Sign-in link is not valid", target.error));
+  }
+  sendSignInPage(req, res, 200, target);
+});
+
+router.post("/sso/login", async (req, res) => {
+  const target = readSsoTarget(req.body);
+  if ("error" in target) {
+    return res.status(400).type("html").send(renderMessagePage("Sign-in link is not valid", target.error));
+  }
+
+  const parsed = loginSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return sendSignInPage(req, res, 400, target, { error: "Enter your email and password." });
+  }
+  const { email, password } = parsed.data;
+
+  try {
+    const clientIp = getClientIp(req);
+    const rateLimitKey = `login:${email.toLowerCase()}:${clientIp}`;
+    const rateCheck = checkAuthRateLimit(rateLimitKey);
+    if (!rateCheck.allowed) {
+      return sendSignInPage(req, res, 429, target, {
+        email,
+        error: `Too many sign-in attempts. Try again in ${rateCheck.remainingSeconds} seconds.`,
+      });
+    }
+
+    const result = await authService.login(email, password, clientIp);
+    if (!result.success || !result.user) {
+      return sendSignInPage(req, res, 401, target, { email, error: result.error || "Sign-in failed" });
+    }
+    clearAuthRateLimit(rateLimitKey);
+
+    if (result.requiresMfa || !result.accessToken) {
+      return sendSignInPage(req, res, 400, target, {
+        email,
+        error: "This account uses two-factor sign-in, which this page does not support yet. Sign in inside the app instead.",
+      });
+    }
+
+    res.setHeader("Set-Cookie", buildSsoCookie(result.accessToken));
+    await redirectWithCode(res, result.user.id, target.subdomain, target.callback);
+  } catch (error: any) {
+    console.error("SSO login error:", error);
+    sendSignInPage(req, res, 500, target, { email, error: "Sign-in failed. Try again." });
   }
 });
 
@@ -641,6 +733,10 @@ router.post("/sso/token", async (req, res) => {
     if (!result.success) {
       return res.status(401).json({ error: result.error });
     }
+
+    // Count only failed exchanges; otherwise five sign-ins in 15 minutes
+    // from one address would lock that address out of SSO.
+    clearAuthRateLimit(`sso_token:${clientIp}`);
 
     res.json({
       access_token: result.accessToken,
