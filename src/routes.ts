@@ -155,6 +155,13 @@ router.post("/login", async (req, res) => {
       });
     }
 
+    // Also remember the person on this host for SSO. A browser stores this only
+    // when the app sent the request with credentials (same site, e.g.
+    // spacechild.love), so other apps' "Sign in with Space Child" goes straight through.
+    if (result.accessToken) {
+      res.setHeader("Set-Cookie", buildSsoCookie(result.accessToken));
+    }
+
     res.json({
       success: true,
       user: {
