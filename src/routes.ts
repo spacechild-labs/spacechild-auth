@@ -734,6 +734,10 @@ router.post("/sso/token", async (req, res) => {
       return res.status(401).json({ error: result.error });
     }
 
+    // Count only failed exchanges; otherwise five sign-ins in 15 minutes
+    // from one address would lock that address out of SSO.
+    clearAuthRateLimit(`sso_token:${clientIp}`);
+
     res.json({
       access_token: result.accessToken,
       refresh_token: result.refreshToken,
