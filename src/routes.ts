@@ -664,6 +664,12 @@ router.get("/sso/login", (req, res) => {
 });
 
 router.post("/sso/login", async (req, res) => {
+  // Only this host's own sign-in form may post here (no login CSRF from other sites).
+  const fetchSite = req.headers["sec-fetch-site"];
+  if (fetchSite && fetchSite !== "same-origin") {
+    return res.status(403).type("html").send(renderMessagePage("Sign-in refused", "Open the sign-in page from the app and try again."));
+  }
+
   const target = readSsoTarget(req.body);
   if ("error" in target) {
     return res.status(400).type("html").send(renderMessagePage("Sign-in link is not valid", target.error));

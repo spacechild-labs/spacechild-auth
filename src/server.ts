@@ -61,8 +61,11 @@ export function createApp() {
         return callback(null, true);
       }
       
-      console.warn(`CORS rejected origin: ${origin}`);
-      callback(new Error(`CORS policy violation: ${origin} not allowed`));
+      // Not an allowed origin: send no CORS headers, so the browser keeps the
+      // answer from that page. Do not throw: that turned every request with an
+      // unknown Origin (including a form post on this host's own sign-in page,
+      // which browsers may send as "null") into a 500.
+      callback(null, false);
     },
     credentials: true, // Allow cookies/auth headers
     methods: ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
